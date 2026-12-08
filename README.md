@@ -14,7 +14,7 @@ It combines automated security analysis, rule-based detection, centralized scan 
 
 ---
 
-## 🚀 Live Deployment
+## 🚀 Live Deployment(On Backend first & then Frontend)
 
 | Component | Platform | URL |
 |---|---|---|
