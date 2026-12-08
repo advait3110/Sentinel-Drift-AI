@@ -3,18 +3,17 @@
 """
 AI summary of scan findings using Google's google-genai SDK.
 
-Design rules:
-- AI explains findings; it never decides severity, score or pass/fail.
-- Only structured, truncated findings are sent to Gemini.
-- Uploaded configuration files are never sent directly.
-- Untrusted configuration values are treated as data.
-- AI failure never fails the scan.
-- AI requests have a configurable timeout.
+Primary model: gemini-3.5-flash-lite
+Fallback model: gemini-3.8-flash
+
+The AI explains findings. Deterministic rule and risk engines remain
+responsible for severity, scoring and pass/fail decisions.
 """
 
 import json
 import logging
 import threading
+import time
 from functools import lru_cache
 
 from app.core.config import (
@@ -27,8 +26,13 @@ from app.schemas import ScanResult
 
 logger = logging.getLogger("sentinel_drift")
 
+PRIMARY_MODEL = "gemini-3.5-flash-lite"
+FALLBACK_MODEL = "gemini-3.8-flash"
+
 MAX_FINDINGS_SENT = 40
 MAX_VALUE_CHARS = 200
+SDK_REQUEST_TIMEOUT_SECONDS = 35
+RETRY_BACKOFF_SECONDS = 2
 
 SYSTEM_INSTRUCTION = """\
 You are a security analyst assistant inside Sentinel Drift, a configuration
@@ -106,22 +110,21 @@ def build_prompt(result: ScanResult) -> str:
 
 @lru_cache(maxsize=1)
 def _client():
-    # Keep the client cached so it is not closed prematurely.
+    """Create and cache the Gemini client."""
     from google import genai
     from google.genai import types
 
     return genai.Client(
         api_key=GEMINI_API_KEY,
         http_options=types.HttpOptions(
-            timeout=AI_TIMEOUT_SECONDS * 1000
+            timeout=SDK_REQUEST_TIMEOUT_SECONDS * 1000
         ),
     )
 
 
 def call_with_timeout(fn, seconds: int):
-    """Run fn in a background thread with a hard timeout."""
-
-    result: dict = {}
+    """Run a function in a background thread with a hard timeout."""
+    result = {}
 
     def run():
         try:
@@ -131,17 +134,36 @@ def call_with_timeout(fn, seconds: int):
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
-    worker.join(seconds)
+    worker.join(max(seconds, 0))
 
     if worker.is_alive():
         raise TimeoutError(
-            f"Gemini did not answer within {seconds} seconds"
+            f"Gemini request exceeded {seconds} seconds."
         )
 
     if "error" in result:
         raise result["error"]
 
     return result.get("value")
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    """Identify temporary provider errors that may succeed on retry."""
+    message = str(exc).upper()
+
+    indicators = (
+        "503",
+        "504",
+        "UNAVAILABLE",
+        "DEADLINE_EXCEEDED",
+        "TIMEOUT",
+        "INTERNAL SERVER ERROR",
+        "500 INTERNAL",
+    )
+
+    return isinstance(exc, TimeoutError) or any(
+        indicator in message for indicator in indicators
+    )
 
 
 def _finish_reason(response) -> str:
@@ -151,10 +173,37 @@ def _finish_reason(response) -> str:
         return "unknown"
 
 
+def _generate_with_model(
+    model: str,
+    prompt: str,
+    types,
+    deadline: float,
+):
+    """Generate a summary using one model within the shared deadline."""
+    remaining = deadline - time.monotonic()
+
+    if remaining <= 0:
+        raise TimeoutError("Overall Gemini time limit reached.")
+
+    return call_with_timeout(
+        lambda: _client().models.generate_content(
+            model=model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_INSTRUCTION,
+                thinking_config=types.ThinkingConfig(
+                    thinking_level="LOW"
+                ),
+            ),
+        ),
+        int(remaining),
+    )
+
+
 def generate_summary(result: ScanResult) -> tuple[str | None, str | None]:
     """
     Return (summary, None) on success.
-    Return (None, reason) if summary generation fails.
+    Return (None, reason) if generation fails.
     """
 
     if not result.findings:
@@ -178,48 +227,87 @@ def generate_summary(result: ScanResult) -> tuple[str | None, str | None]:
         )
 
     prompt = build_prompt(result)
+    deadline = time.monotonic() + AI_TIMEOUT_SECONDS
 
-    try:
-        response = call_with_timeout(
-            lambda: _client().models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_INSTRUCTION,
-                    thinking_config=types.ThinkingConfig(
-                        thinking_level="LOW"
-                    ),
-                ),
-            ),
-            AI_TIMEOUT_SECONDS,
-        )
+    # Try the primary model twice, then the fallback once.
+    model_attempts = (
+        (PRIMARY_MODEL, 2),
+        (FALLBACK_MODEL, 1),
+    )
 
-    except TimeoutError:
-        reason = (
-            f"Gemini did not answer within {AI_TIMEOUT_SECONDS} seconds. "
-            "Try again later."
-        )
-        logger.warning("AI summary skipped: %s", reason)
-        return None, reason
+    errors = []
 
-    except Exception as exc:
-        logger.exception("AI summary failed")
+    for model, max_attempts in model_attempts:
+        for attempt in range(1, max_attempts + 1):
+            if time.monotonic() >= deadline:
+                reason = (
+                    f"Gemini exceeded the overall "
+                    f"{AI_TIMEOUT_SECONDS}-second time limit."
+                )
+                logger.warning("AI summary skipped: %s", reason)
+                return None, reason
 
-        return None, (
-            f"Gemini error ({GEMINI_MODEL}): {str(exc)[:300]}"
-        )
+            try:
+                logger.info(
+                    "Generating AI summary with %s (attempt %s/%s)",
+                    model,
+                    attempt,
+                    max_attempts,
+                )
 
-    text = (response.text or "").strip()
+                response = _generate_with_model(
+                    model=model,
+                    prompt=prompt,
+                    types=types,
+                    deadline=deadline,
+                )
 
-    if not text:
-        reason = (
-            "Gemini returned an empty answer "
-            f"(finish reason: {_finish_reason(response)})."
-        )
-        logger.warning("AI summary skipped: %s", reason)
-        return None, reason
+                text = (response.text or "").strip()
 
-    return text, None
+                if text:
+                    logger.info(
+                        "AI summary generated successfully with %s",
+                        model,
+                    )
+                    return text, None
+
+                raise RuntimeError(
+                    "Gemini returned an empty answer "
+                    f"(finish reason: {_finish_reason(response)})."
+                )
+
+            except Exception as exc:
+                errors.append(f"{model}: {str(exc)[:200]}")
+
+                logger.warning(
+                    "Gemini request failed using %s: %s",
+                    model,
+                    str(exc)[:300],
+                )
+
+                if not _is_transient_error(exc):
+                    # Don't retry authentication, permission or
+                    # invalid-request errors.
+                    break
+
+                if attempt < max_attempts:
+                    remaining = deadline - time.monotonic()
+
+                    if remaining <= RETRY_BACKOFF_SECONDS:
+                        break
+
+                    time.sleep(RETRY_BACKOFF_SECONDS)
+
+        # Continue to the fallback model if the primary failed.
+
+    reason = (
+        "AI summary could not be generated. "
+        + " | ".join(errors[-3:])
+    )
+
+    logger.error("All Gemini summary attempts failed: %s", reason)
+
+    return None, reason
 
 
 def summarize_findings(result: ScanResult) -> str | None:
